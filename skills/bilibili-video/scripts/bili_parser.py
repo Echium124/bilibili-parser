@@ -241,6 +241,7 @@ def cmd_audio(args: argparse.Namespace) -> int:
         bitrate=args.bitrate,
         start=args.start,
         end=args.end,
+        allow_remote_slice=args.remote_slice,
     )
     res["bvid"] = info["bvid"]
     res["title"] = info["title"]
@@ -263,6 +264,7 @@ def cmd_video(args: argparse.Namespace) -> int:
         fps=args.fps,
         max_video_sec=args.max_video_sec,
         force=args.force,
+        allow_remote_slice=args.remote_slice,
     )
     res["bvid"] = info["bvid"]
     res["title"] = info["title"]
@@ -285,6 +287,7 @@ def cmd_frames(args: argparse.Namespace) -> int:
         min_interval_sec=args.min_interval,
         max_frames=args.max_frames,
         max_height=args.height,
+        allow_remote_slice=args.remote_slice,
     )
     res["bvid"] = info["bvid"]
     res["title"] = info["title"]
@@ -295,10 +298,51 @@ def cmd_frames(args: argparse.Namespace) -> int:
 def cmd_login(args: argparse.Namespace) -> int:
     client = BiliClient()
 
-    if args.from_sessdata:
-        client.save_cookies({"SESSDATA": args.from_sessdata.strip()})
-        status = client.get_auth_status()
-        return _emit({"ok": status["logged_in"], **status})
+    if args.from_sessdata is not None:
+        candidate = args.from_sessdata.strip()
+        if not candidate:
+            return _emit(
+                {
+                    "ok": False,
+                    "error_code": "INVALID_SESSDATA",
+                    "error": "SESSDATA cannot be empty; existing credentials unchanged.",
+                },
+                exit_code=1,
+            )
+
+        verify_client = BiliClient(
+            timeout=client.timeout,
+            load_auth=False,
+            cookies={"SESSDATA": candidate},
+        )
+        try:
+            status = verify_client.get_auth_status(persist_session_meta=False)
+        except Exception as exc:
+            return _emit(
+                {
+                    "ok": False,
+                    "error_code": "AUTH_VERIFY_FAILED",
+                    "error": f"暂时无法验证候选凭据，原有本地登录态未修改: {exc}",
+                },
+                exit_code=1,
+            )
+
+        if not status.get("logged_in"):
+            return _emit(
+                {
+                    "ok": False,
+                    "error_code": "INVALID_SESSDATA",
+                    "logged_in": False,
+                    "error": "候选 SESSDATA 凭据无效或已过期，原有本地登录态未修改。",
+                },
+                exit_code=1,
+            )
+
+        new_cookies = {"SESSDATA": candidate}
+        if status.get("mid"):
+            new_cookies["DedeUserID"] = str(status["mid"])
+        client.save_cookies(new_cookies, refresh_token="")
+        return _emit({"ok": True, **status, "source": "file:.auth/cookies.json"})
 
     if args.poll:
         pending = _read_json_file(PENDING_QR_FILE)
@@ -419,6 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--end", default=None, help="Optional end timestamp (SS, MM:SS, or HH:MM:SS)")
     p_aud.add_argument("--chunk-sec", type=int, default=900, help="Max seconds per audio chunk (default 900)")
     p_aud.add_argument("--bitrate", default="40k", help="Target audio bitrate (default 40k)")
+    p_aud.add_argument("--remote-slice", action="store_true", help="Opt in to FFmpeg direct HTTP Range slicing")
     p_aud.set_defaults(func=cmd_audio)
 
     p_vid = sub.add_parser("video", help="Tier 3A: prepare compact MP4 clip for Gemini native video")
@@ -430,6 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vid.add_argument("--fps", type=float, default=1.0, help="Target FPS (default 1.0)")
     p_vid.add_argument("--max-video-sec", type=int, default=600, help="Guardrail max clip duration (default 600)")
     p_vid.add_argument("--force", action="store_true", help="Override duration guardrail")
+    p_vid.add_argument("--remote-slice", action="store_true", help="Opt in to FFmpeg direct HTTP Range slicing")
     p_vid.set_defaults(func=cmd_video)
 
     p_frm = sub.add_parser("frames", help="Tier 3B: extract scene-change deduplicated keyframes")
@@ -441,6 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_frm.add_argument("--threshold", type=float, default=0.25, help="Scene change threshold (default 0.25)")
     p_frm.add_argument("--min-interval", type=float, default=8.0, help="Min seconds between kept frames")
     p_frm.add_argument("--max-frames", type=int, default=24, help="Max frames to output (default 24)")
+    p_frm.add_argument("--remote-slice", action="store_true", help="Opt in to FFmpeg direct HTTP Range slicing")
     p_frm.set_defaults(func=cmd_frames)
 
     p_log = sub.add_parser("login", help="Sign in to Bilibili via official Web QR code")

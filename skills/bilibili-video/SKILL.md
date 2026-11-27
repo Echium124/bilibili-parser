@@ -45,7 +45,7 @@ Escalate tiers based strictly on **evidence sufficiency & accuracy**: absent sub
    - `subtitles.status` is `absent` or `login_required` (and user does not ask to log in first).
    - **Targeted segment verification (`--start` / `--end` preferred)**: If Tier 1 subtitles are generally good except for localized garbled technical terms, English names, broken numbers/percentages, or suspicious homophones (e.g., `FrontierMath` -> `funtier max`), slice **only the affected window** with:
      `audio "<input>" --start MM:SS --end MM:SS`
-     Short slices fetch via HTTP Range when supported, saving both bandwidth and audio tokens.
+     Short slices reduce model audio tokens while downloading via Python's validated downloader by default (`--remote-slice` is opt-in only).
    - **Full-audio fallback**: Run full `audio "<input>" [--page N]` only when subtitles are absent or broadly unreliable. **Never install or invoke Whisper.** Read `chunks[i].path` sequentially with `read_file` and map `global_sec = chunk.start_sec + local_sec`.
 
 3. **Tier 3 — Native Visual (`video` / `frames` + `read_file`)**
@@ -54,9 +54,9 @@ Escalate tiers based strictly on **evidence sufficiency & accuracy**: absent sub
    - **Choose resolution and frame rate to fit the visual detail**:
      - **Small text, IDE code, terminal errors, math formulas, dense tables/charts**: do **not** default to blurry `480p@1fps`—pass `--height 720` or `--height 1080` (`frames` or a short `video` slice).
      - **Brief flashed screenshots or rapid UI transitions**: use a short `5s–30s` `video` window with higher FPS (e.g., `--fps 2 --height 720`), or dense `frames` (`--min-interval 1 --height 720`), because sparse uniform fallback frames can miss brief overlays.
-     - **General scene understanding / talking-head + occasional B-roll**: `video "<input>" --start MM:SS --end MM:SS --height 480 --fps 1` (targeted slices download via remote Range when shorter than full track).
+     - **General scene understanding / talking-head + occasional B-roll**: `video "<input>" --start MM:SS --end MM:SS --height 480 --fps 1`.
      - **Long PPT/slide lectures**: scan with `frames "<input>" [--start MM:SS --end MM:SS] --height 720 --max-frames 20`, then slice key moments with `video` if animated or fine text needs motion.
-   - **Always verify coverage**: Check `coverage_status` (`full` vs `partial`), `actual_start_ts`–`actual_end_ts`, and `is_preview_only`. Never claim you saw an unreturned segment.
+   - **Always verify per-track coverage**: Check `video_coverage_status` / `audio_coverage_status` (for `video`), `window_coverage_status` / `coverage_mode: "sampled_keyframes"` / `frame_timestamps` (for `frames`), `actual_start_ts`–`actual_end_ts`, and `is_preview_only`. Never treat discrete `frames` as continuous viewing, and never claim you saw an unreturned segment.
 
 ## Hybrid Combination Playbook (复合使用)
 

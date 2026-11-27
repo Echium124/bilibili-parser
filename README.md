@@ -18,8 +18,8 @@
 ## 三档按需解析策略
 
 1. **Tier 1 极速文本（`inspect`）**：拉取视频元信息、分 P 目录、热门/置顶评论、可选高能弹幕；已登录时自动抓取 CC/AI 字幕与 B 站官方 AI 总结。各数据源返回独立状态（`available` / `absent` / `login_required` / `upstream_error`），可选源异常降级为警告而非丢弃主结果，缓存按账号态与请求参数隔离。
-2. **Tier 2 原生听觉（`audio`）**：匿名即可用。支持通过 `--start`/`--end` 局部截取需复核的音频区间（优先尝试 FFmpeg HTTP Range 远端裁剪，失败自动回退本地缓存），转码为单声道低码率 `.mp3` 并自动分片，交由 Gemini 4 原生音频理解直接收听，无需本地 Whisper。
-3. **Tier 3 原生视觉（`video` / `frames`）**：匿名可用 360p/480p，登录支持 720p/1080p。支持 `--start`/`--end`、可调 `--height`（`360/480/720/1080`）与 `--fps`，长视频短切片优先走远端 Range 裁剪；输出包含实际覆盖区间与 `coverage_status`（`full` / `partial`），试看源独立缓存，避免缺帧或越界误报。
+2. **Tier 2 原生听觉（`audio`）**：匿名即可用。支持通过 `--start`/`--end` 局部截取需复核的音频区间，默认经 Python 统一 HTTP 校验器下载至本地缓存后再离线切片转码为单声道低码率 `.mp3` 并自动分片（`--remote-slice` 为可选参数），交由 Gemini 4 原生音频理解直接收听，无需本地 Whisper。
+3. **Tier 3 原生视觉（`video` / `frames`）**：匿名可用 360p/480p，登录支持 720p/1080p。支持 `--start`/`--end`、可调 `--height`（`360/480/720/1080`）与 `--fps`，默认离线经 FFmpeg 处理本地缓存文件；`video` 分别校验并汇报视频轨与音轨真实覆盖区间（`video_coverage_status` / `audio_coverage_status`），`frames` 保留源帧原始 PTS 时间戳并明确标识为离散采样（`coverage_mode: "sampled_keyframes"`），试看源独立缓存，避免缺帧、音画不等长或越界误报。
 
 ## 实测 Token 基准与自适应升档原则
 
@@ -62,8 +62,8 @@ python -m unittest discover -s skills/bilibili-video/scripts/tests -v
 
 ## 故障排查
 
-- 若 B 站接口返回风控（`-352` / HTTP `412`）或提示 `login_required`，请先运行 `auth-status` 检查登录态，必要时执行 `login` 用手机 B 站 App 扫码一次（登录/退出会自动失效旧的 `inspect` 缓存）。
-- 凭据保存在插件私有目录 `.auth/cookies.json` 中，支持通过 `BILIBILI_SESSDATA` 环境变量覆盖；所有网络请求强制限制协议、跨主机不携带登录 Cookie。
+- 若 B 站接口返回风控（`-352` / HTTP `412`）或提示 `login_required`，请先运行 `auth-status` 检查登录态，必要时执行 `login` 用手机 B 站 App 扫码一次（登录/退出会自动失效旧的 `inspect` 缓存）；使用 `--from-sessdata` 导入时会先独立校验有效性，失败不覆盖原有登录态。
+- 凭据保存在插件私有目录 `.auth/cookies.json` 中，支持通过 `BILIBILI_SESSDATA` 环境变量覆盖；所有网络请求强制限制协议、跨主机不携带登录 Cookie，默认拒绝 DNS 解析失败及私有/回环地址（仅在检测到本地代理或设置 `BILIBILI_ALLOW_PROXY_FAKE_IP=1` 时，允许域名解析至 `198.18.0.0/15` TUN Fake-IP）。
 
 ## 开源协议
 

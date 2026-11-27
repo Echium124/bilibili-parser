@@ -22,10 +22,13 @@ Load this file only when diagnosing Bilibili API failures, subtitle gaps, or med
   - `login_required`: Requires authenticated session (`SESSDATA`).
   - `upstream_error`: API returned non-zero risk-control/rate-limit code (e.g., `-352`, HTTP `412`) or network/parse error; degraded results are never cached for 1h.
   - `skipped`: Optional source skipped by CLI flags (e.g., `--comments 0`, omitted `--with-danmaku`).
-- `audio` / `video` / `frames` return `coverage_status`:
-  - `full`: Returned output covers the requested `[start, end]` range within tolerance.
-  - `partial`: Output was clamped by playable duration (e.g., preview-only stream or shorter media than metadata); inspect `actual_start_ts` / `actual_end_ts` vs `requested_*`.
+- `audio` / `video` / `frames` coverage fields:
+  - `audio` / `video` return `coverage_status` (`full` vs `partial`), and `video` reports per-track `video_coverage_status` / `audio_coverage_status` alongside `video_actual_end_ts` / `audio_actual_end_ts` (never using container duration alone to mask a shorter video track).
+  - `frames` returns `coverage_mode: "sampled_keyframes"`, `coverage_status: "sampled" | "partial"`, `window_coverage_status: "full" | "partial"`, and `frame_timestamps` preserving original source-frame `pts_time`.
   - `RANGE_OUT_OF_BOUNDS` / `EMPTY_MEDIA_OUTPUT` / `NO_FRAMES_EXTRACTED`: Fail explicitly with `ok: false` when nothing usable exists in the requested window.
+- Network security boundary:
+  - Default downloads run through Python `safe_urlopen()` (with standard HTTP redirect/error handling, HTTP `200`/`206` check on media streams, per-hop host/IP validation, and cross-host `Cookie`/`Authorization` stripping). FFmpeg reads local cached files by default (`--remote-slice` is opt-in because FFmpeg manages its own HTTP redirects).
+  - Direct DNS resolution failures and literal private/loopback/Fake-IP (`198.18.0.0/15`) addresses are blocked (`UNSAFE_URL`). When a local HTTP/HTTPS proxy is configured (or `BILIBILI_ALLOW_PROXY_FAKE_IP=1` is set), domain names resolved to `198.18.0.0/15` TUN Fake-IPs are permitted.
 
 ## Common Error Codes
 

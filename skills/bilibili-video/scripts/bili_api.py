@@ -407,13 +407,20 @@ def validate_url_target(
 
     proxies = urllib.request.getproxies()
     has_proxy = bool(proxies.get(scheme) or proxies.get("all"))
+    allow_fake_ip_env = os.environ.get("BILIBILI_ALLOW_PROXY_FAKE_IP", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    allow_fake_ip = has_proxy or allow_fake_ip_env
     port = parsed.port or (443 if scheme == "https" else 80)
     try:
         addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
+    except OSError as exc:
         if has_proxy:
             return parsed
-        return parsed
+        raise BiliAPIError("UNSAFE_URL", f"Failed to resolve host {host}: {exc}") from exc
 
     for info in addr_infos:
         ip_str = str(info[4][0]).split("%", 1)[0]
@@ -421,7 +428,7 @@ def validate_url_target(
             ip_obj = ipaddress.ip_address(ip_str)
         except ValueError:
             continue
-        if _is_forbidden_ip(ip_obj, allow_fake_ip=True):
+        if _is_forbidden_ip(ip_obj, allow_fake_ip=allow_fake_ip):
             raise BiliAPIError("UNSAFE_URL", f"Host {host} resolved to forbidden IP {ip_str}")
 
     return parsed
@@ -456,12 +463,16 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if new_req is None:
             return None
 
-        old_host = (urllib.parse.urlparse(req.full_url).hostname or "").rstrip(".").lower()
+        old_parsed = urllib.parse.urlparse(req.full_url)
+        old_host = (old_parsed.hostname or "").rstrip(".").lower()
         new_host = (new_parsed.hostname or "").rstrip(".").lower()
+        old_port = old_parsed.port or (443 if (old_parsed.scheme or "").lower() == "https" else 80)
+        new_port = new_parsed.port or (443 if (new_parsed.scheme or "").lower() == "https" else 80)
         cookie_safe = (
             new_parsed.scheme.lower() == "https"
             and new_host in TRUSTED_COOKIE_HOSTS
             and new_host == old_host
+            and old_port == new_port
         )
         if not cookie_safe:
             for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
@@ -516,9 +527,12 @@ def safe_urlopen(
     redirect_handler.max_redirections = max_redirects
     handlers: list[urllib.request.BaseHandler] = [
         urllib.request.ProxyHandler(),
+        urllib.request.UnknownHandler(),
         urllib.request.HTTPHandler(),
         urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
         redirect_handler,
+        urllib.request.HTTPErrorProcessor(),
     ]
     if cookie_jar is not None:
         handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
@@ -546,12 +560,27 @@ def invalidate_inspect_caches() -> int:
 class BiliClient:
     """Stateful Bilibili Web API client handling buvid3, WBI keys, and SESSDATA."""
 
-    def __init__(self, timeout: int = 20) -> None:
+    def __init__(
+        self,
+        timeout: int = 20,
+        *,
+        load_auth: bool = True,
+        cookies: dict[str, str] | None = None,
+    ) -> None:
         self.timeout = timeout
         self.cookies: dict[str, str] = {}
         self.cookie_source: str = "anonymous"
         self._session_meta: dict[str, Any] = _read_json_file(SESSION_META_FILE)
-        self._load_auth_cookies()
+        if load_auth:
+            self._load_auth_cookies()
+        else:
+            clean = {str(k): str(v) for k, v in (cookies or {}).items() if v}
+            if clean:
+                self.cookies.update(clean)
+                self.cookie_source = "candidate"
+            for key in ("buvid3", "buvid4"):
+                if not self.cookies.get(key) and self._session_meta.get(key):
+                    self.cookies[key] = str(self._session_meta[key])
 
     def _load_auth_cookies(self) -> None:
         env_cookie = os.environ.get("BILIBILI_COOKIE", "").strip()
@@ -651,7 +680,7 @@ class BiliClient:
         )
         return json.loads(raw.decode("utf-8"))
 
-    def ensure_buvid(self, force_refresh: bool = False) -> None:
+    def ensure_buvid(self, force_refresh: bool = False, persist: bool = True) -> None:
         now = time.time()
         expires_at = float(self._session_meta.get("buvid_expires_at", 0) or 0)
         if not force_refresh and self.cookies.get("buvid3") and now < expires_at:
@@ -672,7 +701,8 @@ class BiliClient:
                 self.cookies["buvid4"] = b_4
                 self._session_meta["buvid4"] = b_4
             self._session_meta["buvid_expires_at"] = now + 24 * 3600
-            _write_json_file(SESSION_META_FILE, self._session_meta)
+            if persist:
+                _write_json_file(SESSION_META_FILE, self._session_meta)
         except Exception:
             # Non-fatal if already present or transient network hiccup
             pass
@@ -716,8 +746,8 @@ class BiliClient:
             return data
         return {}
 
-    def get_auth_status(self) -> dict[str, Any]:
-        self.ensure_buvid()
+    def get_auth_status(self, persist_session_meta: bool = True) -> dict[str, Any]:
+        self.ensure_buvid(persist=persist_session_meta)
         nav = self._request_json("https://api.bilibili.com/x/web-interface/nav")
         data = nav.get("data") or {}
         is_login = bool(data.get("isLogin"))
@@ -892,7 +922,50 @@ class BiliClient:
                 "error": f"Failed to download subtitle track: {exc}",
             }
 
-        body = sub_json.get("body") or []
+        if not isinstance(sub_json, dict):
+            return {
+                "status": "upstream_error",
+                "available": False,
+                "need_login_subtitle": need_login,
+                "track_count": len(tracks),
+                "tracks": [{"lan": t["lan"], "lan_doc": t["lan_doc"]} for t in tracks],
+                "language": chosen["lan"],
+                "language_doc": chosen["lan_doc"],
+                "text": "",
+                "error_code": "INVALID_SUBTITLE_PAYLOAD",
+                "error": "Subtitle track payload is not a JSON object.",
+            }
+
+        sub_code = sub_json.get("code")
+        if sub_code not in (0, None):
+            return {
+                "status": "upstream_error",
+                "available": False,
+                "need_login_subtitle": need_login,
+                "track_count": len(tracks),
+                "tracks": [{"lan": t["lan"], "lan_doc": t["lan_doc"]} for t in tracks],
+                "language": chosen["lan"],
+                "language_doc": chosen["lan_doc"],
+                "text": "",
+                "error_code": sub_code,
+                "error": str(sub_json.get("message") or f"Subtitle payload error {sub_code}"),
+            }
+
+        body = sub_json.get("body")
+        if not isinstance(body, list) or any(not isinstance(item, dict) for item in body):
+            return {
+                "status": "upstream_error",
+                "available": False,
+                "need_login_subtitle": need_login,
+                "track_count": len(tracks),
+                "tracks": [{"lan": t["lan"], "lan_doc": t["lan_doc"]} for t in tracks],
+                "language": chosen["lan"],
+                "language_doc": chosen["lan_doc"],
+                "text": "",
+                "error_code": "INVALID_SUBTITLE_PAYLOAD",
+                "error": "Subtitle track payload missing valid 'body' list.",
+            }
+
         formatted = format_subtitle_lines(body)
         return {
             "status": "available" if formatted else "absent",
@@ -1269,13 +1342,16 @@ class BiliClient:
         return {"status": "error", "code": code, "message": message or f"Unexpected poll code {code}"}
 
     def save_cookies(self, cookies: dict[str, str], refresh_token: str = "") -> None:
-        self.cookies.update({k: v for k, v in cookies.items() if v})
+        for stale_key in ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"):
+            self.cookies.pop(stale_key, None)
+        clean = {str(k): str(v) for k, v in cookies.items() if v}
+        self.cookies.update(clean)
         self.cookie_source = "file:.auth/cookies.json"
         _write_json_file(
             COOKIES_FILE,
             {
                 "updated_at": int(time.time()),
-                "cookies": {k: v for k, v in cookies.items() if v},
+                "cookies": clean,
                 "refresh_token": refresh_token,
             },
         )

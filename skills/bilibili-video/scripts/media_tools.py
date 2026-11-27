@@ -88,12 +88,18 @@ def download_stream(urls: list[str], dest_path: Path, referer: str, timeout: int
                     headers=headers,
                     timeout=timeout,
                     allow_cookies=False,
-                ) as resp, part_path.open("wb") as fh:
-                    while True:
-                        chunk = resp.read(262144)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
+                ) as resp:
+                    status = getattr(resp, "status", None)
+                    if status is None and hasattr(resp, "getcode"):
+                        status = resp.getcode()
+                    if status is not None and int(status) not in (200, 206):
+                        raise RuntimeError(f"Unexpected HTTP status {status} while downloading {url}")
+                    with part_path.open("wb") as fh:
+                        while True:
+                            chunk = resp.read(262144)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
                 if part_path.stat().st_size == 0:
                     raise RuntimeError("Downloaded 0 bytes")
                 part_path.replace(dest_path)
@@ -193,6 +199,66 @@ def _probe_duration_with_ffmpeg(ffmpeg_exe: str, media_path: Path, fallback_sec:
     if info["duration_sec"] is not None:
         return float(info["duration_sec"])
     return float(fallback_sec)
+
+
+def _parse_last_ffmpeg_time(stderr: str) -> float | None:
+    matches = re.findall(r"time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr or "")
+    if not matches:
+        return None
+    h, m, s = matches[-1]
+    return int(h) * 3600.0 + int(m) * 60.0 + float(s)
+
+
+def _parse_last_ffmpeg_frame_count(stderr: str) -> int | None:
+    matches = re.findall(r"frame=\s*(\d+)", stderr or "")
+    if not matches:
+        return None
+    return int(matches[-1])
+
+
+def _probe_stream_durations_with_ffmpeg(ffmpeg_exe: str, media_path: Path) -> dict[str, Any]:
+    """Measure per-track video and audio durations alongside container metadata."""
+    info = _probe_media_with_ffmpeg(ffmpeg_exe, media_path)
+    video_duration_sec: float | None = None
+    video_frames: int | None = None
+    audio_duration_sec: float | None = None
+
+    if info["has_video"]:
+        proc_v = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", str(media_path), "-map", "0:v:0", "-f", "null", "-"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        video_duration_sec = _parse_last_ffmpeg_time(proc_v.stderr)
+        video_frames = _parse_last_ffmpeg_frame_count(proc_v.stderr)
+        if video_duration_sec is None:
+            video_duration_sec = info["duration_sec"]
+
+    if info["has_audio"]:
+        proc_a = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", str(media_path), "-map", "0:a:0", "-c", "copy", "-f", "null", "-"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        audio_duration_sec = _parse_last_ffmpeg_time(proc_a.stderr)
+        if audio_duration_sec is None:
+            audio_duration_sec = info["duration_sec"]
+
+    return {
+        **info,
+        "container_duration_sec": info["duration_sec"],
+        "video_duration_sec": video_duration_sec,
+        "video_frames": video_frames,
+        "audio_duration_sec": audio_duration_sec,
+    }
 
 
 def _safe_tag(text: str) -> str:
@@ -372,6 +438,7 @@ def prepare_audio(
     bitrate: str = "40k",
     start: str | None = None,
     end: str | None = None,
+    allow_remote_slice: bool = False,
 ) -> dict[str, Any]:
     """Download/slice DASH audio and transcode/split into <=15min/<=15MB chunks for Gemini audio."""
     bvid = str(video_info["bvid"])
@@ -479,7 +546,7 @@ def prepare_audio(
     download_mode = "local_cached_track"
     real_playable_sec = playable_sec
 
-    if _should_try_remote_slice([raw_audio], is_sliced, eff_dur, playable_sec):
+    if allow_remote_slice and _should_try_remote_slice([raw_audio], is_sliced, eff_dur, playable_sec):
         for r_url in stream["urls"][:2]:
             try:
                 remote_args = _remote_input_args(r_url, referer, eff_start, eff_dur)
@@ -618,8 +685,9 @@ def prepare_video(
     max_video_sec: int = 600,
     max_size_mb: float = 18.0,
     force: bool = False,
+    allow_remote_slice: bool = False,
 ) -> dict[str, Any]:
-    """Prepare a compact targeted MP4 clip for Gemini native video reading, with length & coverage guardrails."""
+    """Prepare a compact targeted MP4 clip for Gemini native video reading, with per-track coverage checks."""
     bvid = str(video_info["bvid"])
     cid = int(page_info["cid"])
     duration = int(page_info.get("duration") or video_info.get("duration") or 0)
@@ -691,6 +759,8 @@ def prepare_video(
             "path": str(out_mp4),
             "size_mb": size_mb,
             "est_tokens": int(round(max(0.0, actual_end - req_start) * 263)),
+            "video_coverage_status": cov["coverage_status"],
+            "audio_coverage_status": cov["coverage_status"],
             **cov,
             "warning": combined_warn,
         }
@@ -715,11 +785,12 @@ def prepare_video(
     compact_rate = 107 if fps <= 1.0 else min(263, int(round(107 * fps)))
 
     if out_mp4.is_file() and out_mp4.stat().st_size > 0 and meta_path.is_file():
-        probe_cached = _probe_media_with_ffmpeg(ffmpeg_exe, out_mp4)
-        if probe_cached["has_video"] and (probe_cached["duration_sec"] or 0.0) > 0.05:
-            cached = json.loads(meta_path.read_text(encoding="utf-8"))
-            cached["cached"] = True
-            return cached
+        cached = json.loads(meta_path.read_text(encoding="utf-8"))
+        if cached.get("video_coverage_status"):
+            probe_cached = _probe_media_with_ffmpeg(ffmpeg_exe, out_mp4)
+            if probe_cached["has_video"] and (probe_cached["duration_sec"] or 0.0) > 0.05:
+                cached["cached"] = True
+                return cached
         out_mp4.unlink(missing_ok=True)
         meta_path.unlink(missing_ok=True)
 
@@ -764,11 +835,12 @@ def prepare_video(
         return eff_h
 
     download_mode = "local_cached_track"
-    real_playable_sec = playable_sec
+    real_video_playable_sec = playable_sec
+    real_audio_playable_sec = playable_sec
     effective_h = min(max_height, v_stream["height"] or max_height)
     remote_ok = False
 
-    if _should_try_remote_slice(raw_needed, is_sliced, eff_dur, playable_sec, max_height=max_height):
+    if allow_remote_slice and _should_try_remote_slice(raw_needed, is_sliced, eff_dur, playable_sec, max_height=max_height):
         for v_url in v_stream["urls"][:2]:
             a_url = a_stream["urls"][0] if (a_stream and a_stream["urls"]) else None
             try:
@@ -793,8 +865,10 @@ def prepare_video(
         if has_audio and a_stream:
             download_stream(a_stream["urls"], raw_audio, referer=referer)
 
-        real_playable_sec = _probe_duration_with_ffmpeg(ffmpeg_exe, raw_video, playable_sec or duration)
-        bounded_real = _resolve_playable_window(req_start, req_end, real_playable_sec, is_preview)
+        real_video_playable_sec = _probe_duration_with_ffmpeg(ffmpeg_exe, raw_video, playable_sec or duration)
+        if has_audio and a_stream:
+            real_audio_playable_sec = _probe_duration_with_ffmpeg(ffmpeg_exe, raw_audio, playable_sec or duration)
+        bounded_real = _resolve_playable_window(req_start, req_end, real_video_playable_sec, is_preview)
         if isinstance(bounded_real, dict):
             return bounded_real
         eff_start, eff_end, eff_dur = bounded_real
@@ -808,9 +882,10 @@ def prepare_video(
         effective_h = _encode_with_size_cap(_local_args_fn, max_height)
         download_mode = "local_cached_track"
 
-    probe_out = _probe_media_with_ffmpeg(ffmpeg_exe, out_mp4)
-    actual_dur = float(probe_out["duration_sec"] or 0.0)
-    if not probe_out["has_video"] or actual_dur <= 0.05:
+    probe_out = _probe_stream_durations_with_ffmpeg(ffmpeg_exe, out_mp4)
+    video_dur = float(probe_out["video_duration_sec"] or 0.0)
+    video_frames = int(probe_out["video_frames"] or 0)
+    if not probe_out["has_video"] or video_dur <= 0.05 or video_frames <= 0:
         out_mp4.unlink(missing_ok=True)
         meta_path.unlink(missing_ok=True)
         return {
@@ -820,12 +895,41 @@ def prepare_video(
             "message": "Produced video clip contains no readable video stream or has zero duration.",
         }
 
-    actual_end = eff_start + actual_dur
-    if real_playable_sec > 0:
-        actual_end = min(real_playable_sec, actual_end)
+    video_actual_end = eff_start + video_dur
+    if not remote_ok and real_video_playable_sec > 0:
+        video_actual_end = min(real_video_playable_sec, video_actual_end)
 
-    cov = _coverage_fields(req_start, req_end, eff_start, actual_end, real_playable_sec, is_preview)
+    audio_dur = float(probe_out["audio_duration_sec"] or 0.0) if (has_audio and probe_out["has_audio"]) else 0.0
+    audio_actual_end: float | None = None
+    if has_audio and probe_out["has_audio"] and audio_dur > 0.05:
+        audio_actual_end = eff_start + audio_dur
+        if not remote_ok and real_audio_playable_sec > 0:
+            audio_actual_end = min(real_audio_playable_sec, audio_actual_end)
+
+    video_is_partial = (video_actual_end < req_end - 0.75) or (eff_start > req_start + 0.75)
+    video_cov_status = "partial" if video_is_partial else "full"
+    if not has_audio:
+        audio_cov_status = "absent"
+        audio_is_partial = False
+    else:
+        audio_is_partial = (
+            audio_actual_end is None
+            or (audio_actual_end < req_end - 0.75)
+            or (eff_start > req_start + 0.75)
+        )
+        audio_cov_status = "partial" if audio_is_partial else "full"
+
+    cov = _coverage_fields(req_start, req_end, eff_start, video_actual_end, real_video_playable_sec, is_preview)
+    cov["coverage_status"] = "partial" if (video_is_partial or audio_is_partial) else "full"
+    if has_audio and audio_actual_end is not None and abs(audio_actual_end - video_actual_end) > 0.75:
+        mismatch_note = (
+            f"Video track covers {format_timestamp(eff_start)}-{format_timestamp(video_actual_end)}, "
+            f"while audio track covers {format_timestamp(eff_start)}-{format_timestamp(audio_actual_end)}."
+        )
+        cov["warning"] = f"{cov['warning']} {mismatch_note}".strip() if "warning" in cov else mismatch_note
+
     size_mb = round(out_mp4.stat().st_size / 1048576, 2)
+    container_dur = float(probe_out["container_duration_sec"] or video_dur)
     result = {
         "ok": True,
         "ffmpeg_available": True,
@@ -836,7 +940,21 @@ def prepare_video(
         "source_height": int(v_stream.get("height") or effective_h),
         "fps": fps,
         "size_mb": size_mb,
-        "est_tokens": int(round(actual_dur * compact_rate)),
+        "est_tokens": int(round(max(video_dur, audio_dur if has_audio else 0.0) * compact_rate)),
+        "container_duration_sec": round(container_dur, 3),
+        "video_duration_sec": round(video_dur, 3),
+        "video_frames": video_frames,
+        "video_actual_start_sec": round(eff_start, 3),
+        "video_actual_end_sec": round(video_actual_end, 3),
+        "video_actual_start_ts": format_timestamp(eff_start),
+        "video_actual_end_ts": format_timestamp(video_actual_end),
+        "video_coverage_status": video_cov_status,
+        "audio_duration_sec": round(audio_dur, 3),
+        "audio_actual_start_sec": round(eff_start, 3) if audio_actual_end is not None else None,
+        "audio_actual_end_sec": round(audio_actual_end, 3) if audio_actual_end is not None else None,
+        "audio_actual_start_ts": format_timestamp(eff_start) if audio_actual_end is not None else None,
+        "audio_actual_end_ts": format_timestamp(audio_actual_end) if audio_actual_end is not None else None,
+        "audio_coverage_status": audio_cov_status,
         **cov,
     }
     meta_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -854,8 +972,9 @@ def extract_keyframes(
     min_interval_sec: float = 8.0,
     max_frames: int = 24,
     max_height: int = 480,
+    allow_remote_slice: bool = False,
 ) -> dict[str, Any]:
-    """Extract scene-change deduplicated keyframes with accurate global timestamps and coverage validation."""
+    """Extract scene-change deduplicated keyframes preserving source PTS and discrete sampling semantics."""
     if int(max_frames) < 1:
         raise ValueError(f"max_frames must be >= 1, got {max_frames}")
     max_frames = int(max_frames)
@@ -899,7 +1018,12 @@ def extract_keyframes(
     manifest_path = out_dir / "frames_manifest.json"
     if manifest_path.is_file():
         cached = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if cached.get("ok") and cached.get("frames") and all(Path(f["path"]).is_file() for f in cached["frames"]):
+        if (
+            cached.get("ok")
+            and cached.get("coverage_mode")
+            and cached.get("frames")
+            and all(Path(f["path"]).is_file() for f in cached["frames"])
+        ):
             cached["cached"] = True
             return cached
 
@@ -912,7 +1036,16 @@ def extract_keyframes(
     jpeg_q = "3" if max_height >= 720 else "4"
     tmp_pattern = str(out_dir / "raw_%05d.jpg")
 
-    def _run_extract_passes(input_args: list[str], clip_duration_sec: float) -> tuple[list[Path], list[float]]:
+    def _extract_input_duration(stderr: str) -> float | None:
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr or "")
+        if not m:
+            return None
+        return int(m.group(1)) * 3600.0 + int(m.group(2)) * 60.0 + float(m.group(3))
+
+    def _run_extract_passes(
+        input_args: list[str],
+        clip_duration_sec: float,
+    ) -> tuple[list[Path], list[float], bool, float, float | None]:
         proc = _run_ffmpeg(
             ffmpeg_exe,
             [
@@ -929,46 +1062,61 @@ def extract_keyframes(
             ],
             check=False,
         )
-        pts_local = [float(m.group(1)) for m in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", proc.stderr)]
+        pts_local = [max(0.0, float(m.group(1))) for m in re.finditer(r"pts_time:\s*(-?\d+(?:\.\d+)?)", proc.stderr)]
         raw_local = sorted(out_dir.glob("raw_*.jpg"))
+        detected_dur = _extract_input_duration(proc.stderr)
 
-        if len(raw_local) < 3:
-            for old in raw_local:
-                old.unlink(missing_ok=True)
-            target_count = max(3, min(max_frames, 8)) if clip_duration_sec >= 20 else max(1, min(max_frames, 3))
-            interval = max(1.0, clip_duration_sec / target_count)
-            proc = _run_ffmpeg(
-                ffmpeg_exe,
-                [
-                    *input_args,
-                    "-vf",
-                    f"fps=1/{interval:.3f},scale='min({max_width},iw)':-2,format=yuvj420p,showinfo",
-                    "-strict",
-                    "unofficial",
-                    "-q:v",
-                    jpeg_q,
-                    tmp_pattern,
-                ],
-                check=False,
-            )
-            pts_local = [float(m.group(1)) for m in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", proc.stderr)]
-            raw_local = sorted(out_dir.glob("raw_*.jpg"))
-        return raw_local, pts_local
+        if len(raw_local) >= 3:
+            return raw_local, pts_local, False, min_interval_sec, detected_dur
+
+        for old in raw_local:
+            old.unlink(missing_ok=True)
+        target_count = max(3, min(max_frames, 8)) if clip_duration_sec >= 20 else max(1, min(max_frames, 3))
+        interval = max(1.0, clip_duration_sec / target_count)
+        proc = _run_ffmpeg(
+            ffmpeg_exe,
+            [
+                *input_args,
+                "-vf",
+                (
+                    f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{interval:.3f})',"
+                    f"scale='min({max_width},iw)':-2,format=yuvj420p,showinfo"
+                ),
+                "-vsync",
+                "vfr",
+                "-strict",
+                "unofficial",
+                "-q:v",
+                jpeg_q,
+                tmp_pattern,
+            ],
+            check=False,
+        )
+        pts_local = [max(0.0, float(m.group(1))) for m in re.finditer(r"pts_time:\s*(-?\d+(?:\.\d+)?)", proc.stderr)]
+        raw_local = sorted(out_dir.glob("raw_*.jpg"))
+        detected_dur = detected_dur or _extract_input_duration(proc.stderr)
+        return raw_local, pts_local, True, interval, detected_dur
 
     raw_files: list[Path] = []
     pts_list: list[float] = []
+    used_uniform_fallback = False
+    interval_used = min_interval_sec
+    detected_source_dur: float | None = None
     download_mode = "local_cached_track"
     real_playable_sec = playable_sec
     remote_ok = False
 
-    if _should_try_remote_slice([raw_video], is_sliced, eff_dur, playable_sec, max_height=max_height):
+    if allow_remote_slice and _should_try_remote_slice([raw_video], is_sliced, eff_dur, playable_sec, max_height=max_height):
         for v_url in v_stream["urls"][:2]:
             try:
                 remote_args = _remote_input_args(v_url, referer, eff_start, eff_dur)
-                cand_files, cand_pts = _run_extract_passes(remote_args, eff_dur)
+                cand_files, cand_pts, cand_unif, cand_iv, cand_dur = _run_extract_passes(remote_args, eff_dur)
                 if cand_files:
                     raw_files = cand_files
                     pts_list = cand_pts
+                    used_uniform_fallback = cand_unif
+                    interval_used = cand_iv
+                    detected_source_dur = cand_dur
                     download_mode = "remote_range_slice"
                     remote_ok = True
                     break
@@ -980,28 +1128,37 @@ def extract_keyframes(
     if not remote_ok:
         download_stream(v_stream["urls"], raw_video, referer=referer)
         real_playable_sec = _probe_duration_with_ffmpeg(ffmpeg_exe, raw_video, playable_sec or duration)
+        detected_source_dur = real_playable_sec
         bounded_real = _resolve_playable_window(req_start, req_end, real_playable_sec, is_preview)
         if isinstance(bounded_real, dict):
             return bounded_real
         eff_start, eff_end, eff_dur = bounded_real
         local_args = ["-ss", f"{eff_start:.3f}", "-t", f"{eff_dur:.3f}", "-i", str(raw_video)]
-        raw_files, pts_list = _run_extract_passes(local_args, eff_dur)
+        raw_files, pts_list, used_uniform_fallback, interval_used, pass_dur = _run_extract_passes(local_args, eff_dur)
+        if pass_dur and pass_dur > 0:
+            detected_source_dur = min(detected_source_dur, pass_dur)
+            real_playable_sec = detected_source_dur
         download_mode = "local_cached_track"
+
+    effective_playable = detected_source_dur if (detected_source_dur and detected_source_dur > 0) else real_playable_sec
+    actual_window_end = min(eff_end, effective_playable) if effective_playable > 0 else eff_end
 
     paired: list[tuple[Path, float]] = []
     for idx, fpath in enumerate(raw_files):
-        rel_sec = pts_list[idx] if idx < len(pts_list) else (idx * eff_dur / max(1, len(raw_files)))
+        rel_sec = pts_list[idx] if idx < len(pts_list) else (idx * max(0.0, actual_window_end - eff_start) / max(1, len(raw_files)))
         paired.append((fpath, eff_start + rel_sec))
 
-    # Deduplicate by min_interval_sec
-    filtered: list[tuple[Path, float]] = []
-    last_kept = -1e9
-    for fpath, g_sec in paired:
-        if g_sec - last_kept >= min_interval_sec or not filtered:
-            filtered.append((fpath, g_sec))
-            last_kept = g_sec
-        else:
-            fpath.unlink(missing_ok=True)
+    if used_uniform_fallback:
+        filtered = paired
+    else:
+        filtered = []
+        last_kept = -1e9
+        for fpath, g_sec in paired:
+            if g_sec - last_kept >= min_interval_sec or not filtered:
+                filtered.append((fpath, g_sec))
+                last_kept = g_sec
+            else:
+                fpath.unlink(missing_ok=True)
 
     # Cap at max_frames cleanly (including max_frames == 1)
     if len(filtered) > max_frames:
@@ -1028,14 +1185,14 @@ def extract_keyframes(
         frames.append(
             {
                 "index": idx,
-                "seconds": round(g_sec, 1),
+                "seconds": round(g_sec, 2),
                 "timestamp": format_timestamp(g_sec),
                 "path": str(final_path),
                 "size_kb": round(final_path.stat().st_size / 1024, 1),
             }
         )
 
-    cov = _coverage_fields(req_start, req_end, eff_start, eff_end, real_playable_sec, is_preview)
+    cov = _coverage_fields(req_start, req_end, eff_start, actual_window_end, effective_playable, is_preview)
     if not frames:
         manifest_path.unlink(missing_ok=True)
         return {
@@ -1043,9 +1200,18 @@ def extract_keyframes(
             "error_code": "NO_FRAMES_EXTRACTED",
             "frame_count": 0,
             "frames": [],
+            "coverage_mode": "sampled_keyframes",
+            "window_coverage_status": "partial",
             **cov,
+            "coverage_status": "partial",
             "message": "ffmpeg extracted 0 usable keyframes for the requested window.",
         }
+
+    window_is_partial = (actual_window_end < req_end - 0.75) or (eff_start > req_start + 0.75)
+    if remote_ok and not detected_source_dur and frames[-1]["seconds"] < req_end - max(interval_used, 2.0):
+        window_is_partial = True
+    window_cov_status = "partial" if window_is_partial else "full"
+    cov["coverage_status"] = "partial" if window_is_partial else "sampled"
 
     eff_height = min(max_height, int(v_stream.get("height") or max_height))
     result = {
@@ -1055,8 +1221,18 @@ def extract_keyframes(
         "download_mode": download_mode,
         "height": eff_height,
         "source_height": int(v_stream.get("height") or eff_height),
+        "coverage_mode": "sampled_keyframes",
+        "window_coverage_status": window_cov_status,
+        "sampling_window_start_sec": round(eff_start, 3),
+        "sampling_window_end_sec": round(actual_window_end, 3),
+        "sampling_window_start_ts": format_timestamp(eff_start),
+        "sampling_window_end_ts": format_timestamp(actual_window_end),
+        "source_video_duration_sec": round(effective_playable, 3) if effective_playable > 0 else None,
+        "first_frame_sec": frames[0]["seconds"],
+        "last_frame_sec": frames[-1]["seconds"],
         "first_frame_ts": frames[0]["timestamp"],
         "last_frame_ts": frames[-1]["timestamp"],
+        "frame_timestamps": [f["timestamp"] for f in frames],
         "frame_count": len(frames),
         "frames": frames,
         **cov,
