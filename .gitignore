@@ -1,0 +1,12 @@
+.auth/
+.cache/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.part
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.*

@@ -1,0 +1,20 @@
+{
+  "name": "bilibili-parser",
+  "displayName": "Bilibili Video Parser",
+  "version": "0.1.0",
+  "description": "3-tier on-demand Bilibili video parser for Gemini native multimodal agents: metadata/subtitles/comments (Tier 1), native audio streaming & chunking (Tier 2), and targeted video clips or scene-deduplicated keyframes (Tier 3).",
+  "author": {
+    "name": "Echium124",
+    "url": "https://github.com/Echium124"
+  },
+  "homepage": "https://github.com/Echium124/bilibili-parser",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Echium124/bilibili-parser"
+  },
+  "suggestedPrompts": [
+    "帮我解析这个 B 站视频的核心内容并整理成带时间戳的笔记",
+    "分析这个 B 站教程视频里的代码/PPT 演示关键步骤",
+    "检查 B 站登录状态，或者帮我扫码登录以解锁视频字幕"
+  ]
+}
